@@ -73,7 +73,6 @@ float ui  = 0.0f;    // partie intégrale
 float up  = 0.0f;    // partie proportionnelle
 float control = 0.0f; // commande PI
 volatile float setSpeed = 0.0f; // consigne de vitesse en RPM de sortie réducteur
-volatile float savedSpeed = 0.0f; // sauvegarde de la consigne avant freinage
 float targetSpeed = 0.0f;  // Consigne cible (reçue par UART)
 float currentSpeed = 0.0f; // Consigne actuelle (avec rampe)
 
@@ -84,6 +83,13 @@ volatile uint8_t uartRxByte;
 volatile uint8_t newSpeedReceived = 0;
 volatile char lastReceivedBuffer[20] = "";  // Pour debug
 volatile uint8_t motorDirection = 0;  // 0 = Forward (CW), 1 = Reverse (CCW)
+
+/* --- Frein matériel (broche BRAKE du LMD18200) ---
+   brakeRequest : demandé par l'UART (B1/B0), écrit uniquement dans l'ISR.
+   brakeApplied : état réellement appliqué, géré uniquement par la boucle
+   principale (évite toute course entre l'ISR et le correcteur PI). */
+volatile uint8_t brakeRequest = 0;
+uint8_t brakeApplied = 0;
 
 /* --- Prototypes --- */
 void SystemClock_Config(void);
@@ -98,6 +104,7 @@ void Motor_Reverse(void);
 void Motor_Brake(void);
 void Motor_Release(void);
 void SetDutyCycle(float percent);
+static void PWM_SetCompareNow(uint32_t compare);
 void Error_Handler(void);
 
 /* ============================================================
@@ -137,6 +144,15 @@ int main(void)
 
   while (1)
   {
+    /* Application du frein demandé par l'UART (réactivité <= 10 ms) */
+    if (brakeRequest != brakeApplied)
+    {
+      if (brakeRequest)
+        Motor_Brake();
+      else
+        Motor_Release();
+    }
+
     /* Position instantanée du codeur (lecture 32 bits atomique) */
     int32_t pos = encCount;
 
@@ -200,72 +216,83 @@ int main(void)
       /* Variable duty déclarée ici pour être accessible partout */
       float duty = 0.0f;
 
-      /* ========== RAMPE DE CONSIGNE (SLEW RATE) ========== */
-      /* Transition progressive vers la consigne cible pour éviter les spikes */
-      targetSpeed = setSpeed;  // Consigne reçue par UART
-      float maxChange = 60.0f; // Changement max par itération (60 RPM/200ms = 300 RPM/s)
-      float speedError = targetSpeed - currentSpeed;
-      
-      if (speedError > maxChange) {
-        currentSpeed += maxChange;
-      } else if (speedError < -maxChange) {
-        currentSpeed -= maxChange;
-      } else {
-        currentSpeed = targetSpeed;
-      }
-
-      /* Le régulateur PI fonctionne toujours - c'est currentSpeed qui change */
-      /* vitesse mesurée (sortie réducteur) */
-      /* IMPORTANT: Inverser le signe si le moteur est en marche arrière */
-      float speed = rpm_output;
-      if (motorDirection == 1)  // Reverse (CCW)
+      if (brakeApplied)
       {
-        speed = -speed;  // Inverser la mesure pour correspondre au sens physique
+        /* Frein matériel actif : le PI ne pilote plus le moteur.
+           PWM forcé à 100 % et BRAKE = 1 par Motor_Brake() ; on ne touche
+           pas au PWM ici. ui et currentSpeed restent à 0 jusqu'au relâchement. */
+        duty = 100.0f;   // pour l'affichage
+        err  = 0.0f;
       }
+      else
+      {
+        /* ========== RAMPE DE CONSIGNE (SLEW RATE) ========== */
+        /* Transition progressive vers la consigne cible pour éviter les spikes */
+        targetSpeed = setSpeed;  // Consigne reçue par UART
+        float maxChange = 60.0f; // Changement max par itération (60 RPM/200ms = 300 RPM/s)
+        float speedError = targetSpeed - currentSpeed;
+      
+        if (speedError > maxChange) {
+          currentSpeed += maxChange;
+        } else if (speedError < -maxChange) {
+          currentSpeed -= maxChange;
+        } else {
+          currentSpeed = targetSpeed;
+        }
 
-      /* erreur = consigne - mesure */
-      err = currentSpeed - speed;
+        /* Le régulateur PI fonctionne toujours - c'est currentSpeed qui change */
+        /* vitesse mesurée (sortie réducteur) */
+        /* IMPORTANT: Inverser le signe si le moteur est en marche arrière */
+        float speed = rpm_output;
+        if (motorDirection == 1)  // Reverse (CCW)
+        {
+          speed = -speed;  // Inverser la mesure pour correspondre au sens physique
+        }
 
-        /* ========== FEEDFORWARD : Estimation du duty nécessaire ========== */
-        /* Modèle du moteur : duty ≈ k × vitesse (calibré expérimentalement) */
-        float feedforward = currentSpeed * 0.47f;  // À ajuster selon tests
+        /* erreur = consigne - mesure */
+        err = currentSpeed - speed;
 
-        /* partie proportionnelle */
-        up = Kp * err;
+          /* ========== FEEDFORWARD : Estimation du duty nécessaire ========== */
+          /* Modèle du moteur : duty ≈ k × vitesse (calibré expérimentalement) */
+          float feedforward = currentSpeed * 0.47f;  // À ajuster selon tests
 
-        /* partie intégrale inspirée de ton code : ui = ui + Kp * Ki * err */
-        ui += Kp * Ki * err;
+          /* partie proportionnelle */
+          up = Kp * err;
+
+          /* partie intégrale inspirée de ton code : ui = ui + Kp * Ki * err */
+          ui += Kp * Ki * err;
         
-        /* Limiter l'intégrale pour éviter un windup excessif (cohérent avec duty max) */
-        if (ui > 60.0f) ui = 60.0f;
-        if (ui < -60.0f) ui = -60.0f;
+          /* Limiter l'intégrale pour éviter un windup excessif (cohérent avec duty max) */
+          if (ui > 60.0f) ui = 60.0f;
+          if (ui < -60.0f) ui = -60.0f;
 
-        /* commande totale avec feedforward */
-        control = feedforward + up + ui;
+          /* commande totale avec feedforward */
+          control = feedforward + up + ui;
 
-        /* Commande → duty cycle (0–100 %) */
-        duty = control;
+          /* Commande → duty cycle (0–100 %) */
+          duty = control;
 
-        /* Saturation préventive + anti-windup */
-        if (duty > 100.0f)
-        {
-          duty = 100.0f;
-          // Anti-windup : arrêter l'accumulation de l'intégrale
-          if (err > 0) {
-            ui -= Kp * Ki * err;  // Réduire ui si on sature vers le haut
+          /* Saturation préventive + anti-windup */
+          if (duty > 100.0f)
+          {
+            duty = 100.0f;
+            // Anti-windup : arrêter l'accumulation de l'intégrale
+            if (err > 0) {
+              ui -= Kp * Ki * err;  // Réduire ui si on sature vers le haut
+            }
           }
-        }
-        else if (duty < 0.0f)
-        {
-          duty = 0.0f;
-          // Anti-windup : arrêter l'accumulation de l'intégrale
-          if (err < 0) {
-            ui -= Kp * Ki * err;  // Réduire ui si on sature vers le bas
+          else if (duty < 0.0f)
+          {
+            duty = 0.0f;
+            // Anti-windup : arrêter l'accumulation de l'intégrale
+            if (err < 0) {
+              ui -= Kp * Ki * err;  // Réduire ui si on sature vers le bas
+            }
           }
-        }
 
-        /* Application du duty cycle */
-        SetDutyCycle(duty);
+          /* Application du duty cycle */
+          SetDutyCycle(duty);
+      }
 
       /* ============================================================
          Affichage UART (info vitesse, direction, tension, courant)
@@ -287,12 +314,12 @@ int main(void)
       if (rpm_dec < 0) rpm_dec = -rpm_dec;
 
       snprintf(msg, sizeof(msg),
-               "Pos=%ld  Dir=%s  RPMout=%d.%02d  Cons=%d->%d  Err=%.1f  UI=%.1f  Duty=%d%%  I=%d.%02dA  Vcs=%d.%02dV  Temp=%s\r\n",
+               "Pos=%ld  Dir=%s  RPMout=%d.%02d  Cons=%d->%d  Err=%.1f  UI=%.1f  Duty=%d%%  I=%d.%02dA  Vcs=%d.%02dV  Temp=%s  Brk=%d\r\n",
                (long)pos, direction, rpm_i, rpm_dec,
                (int)currentSpeed, (int)setSpeed,
                err, ui,
                (int)duty, c_i, c_dec,
-               vcs_i, vcs_dec, overTemp ? "HOT" : "OK");
+               vcs_i, vcs_dec, overTemp ? "HOT" : "OK", brakeApplied);
 
       HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), 100);  // Timeout de 100ms au lieu de HAL_MAX_DELAY
       
@@ -547,22 +574,43 @@ void Motor_Reverse(void)
   HAL_GPIO_WritePin(MOTOR_DIR_GPIO, MOTOR_DIR_PIN, GPIO_PIN_RESET);
 }
 
+/* Frein matériel du LMD18200 (Table 1 de la datasheet) :
+     PWM=H, BRAKE=H -> Source1+Source2 ou Sink1+Sink2 (selon DIR) :
+                       bornes du moteur court-circuitées = freinage
+     PWM=L, BRAKE=H -> tous les transistors bloqués (roue libre)
+   Le frein exige donc PWM maintenu à 1 en continu.
+   Ordre des opérations choisi pour ne jamais passer par
+   PWM=H + BRAKE=L (= moteur alimenté) pendant la transition.
+   À n'appeler que depuis la boucle principale. */
 void Motor_Brake(void)
 {
-  // Sauvegarder la consigne actuelle
-  savedSpeed = setSpeed;
-  // Mettre la consigne à 0 pour arrêter le moteur
-  setSpeed = 0.0f;
-  // Réinitialiser l'intégrale
+  /* 1) BRAKE = 1 d'abord : pendant les phases basses du PWM en cours,
+        le pont est en roue libre, jamais alimenté. */
+  HAL_GPIO_WritePin(MOTOR_BRAKE_GPIO, MOTOR_BRAKE_PIN, GPIO_PIN_SET);
+
+  /* 2) PWM à 100 % réel : CCR > ARR -> sortie toujours haute
+        (CCR = ARR laisserait 1 coup d'horloge bas par période). */
+  PWM_SetCompareNow(htim1.Init.Period + 1);
+
+  /* 3) Le PI repartira de zéro au relâchement */
   ui = 0.0f;
+  currentSpeed = 0.0f;
+  brakeApplied = 1;
 }
 
 void Motor_Release(void)
 {
-  // Restaurer la consigne sauvegardée
-  setSpeed = savedSpeed;
-  // Réinitialiser l'intégrale pour un redémarrage propre
+  /* 1) PWM à 0 d'abord : avec BRAKE encore à 1 -> roue libre. */
+  PWM_SetCompareNow(0);
+
+  /* 2) BRAKE = 0 : PWM=L, BRAKE=L -> Source1+Source2, le moteur reste
+        court-circuité jusqu'à ce que le PI remette du duty. */
+  HAL_GPIO_WritePin(MOTOR_BRAKE_GPIO, MOTOR_BRAKE_PIN, GPIO_PIN_RESET);
+
+  /* 3) Redémarrage propre : intégrale nulle, rampe depuis 0 vers setSpeed */
   ui = 0.0f;
+  currentSpeed = 0.0f;
+  brakeApplied = 0;
 }
 
 /* ============================================================
@@ -610,20 +658,17 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         // Vérifier si c'est une commande de frein (commence par 'B')
         else if (uartRxBuffer[0] == 'B' && uartRxIndex == 2)
         {
+          /* On ne fait que poser la demande : c'est la boucle principale
+             qui pilote BRAKE/PWM (Motor_Brake / Motor_Release). La consigne
+             setSpeed n'est pas touchée : elle s'applique au relâchement,
+             y compris si elle a été modifiée pendant le freinage. */
           if (uartRxBuffer[1] == '1')
           {
-            // Frein activé : sauvegarder la consigne et mettre à 0
-            savedSpeed = setSpeed;
-            setSpeed = 0.0f;
-            currentSpeed = 0.0f;  // Forcer l'arrêt immédiat
-            ui = 0.0f;  // Reset intégrale pour le freinage
+            brakeRequest = 1;   // Frein matériel activé
           }
           else if (uartRxBuffer[1] == '0')
           {
-            // Frein désactivé : restaurer la consigne
-            setSpeed = savedSpeed;
-            // NE PAS reset currentSpeed - la rampe va gérer la montée progressive
-            ui = 0.0f;  // Reset intégrale pour le redémarrage
+            brakeRequest = 0;   // Frein relâché
           }
           newSpeedReceived = 1;  // Pour afficher un message
         }
@@ -676,4 +721,14 @@ void SetDutyCycle(float percent)
 
   uint32_t pulse = (uint32_t)((percent / 100.0f) * htim1.Init.Period);
   __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, pulse);
+}
+
+/* Écrit CCR1 et le rend effectif tout de suite.
+   HAL active le préchargement de CCR1 (OC1PE) : sans l'événement de mise
+   à jour (UG), la nouvelle valeur n'agirait qu'à la fin de la période
+   PWM en cours (jusqu'à 40 µs à 25 kHz). */
+static void PWM_SetCompareNow(uint32_t compare)
+{
+  __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, compare);
+  htim1.Instance->EGR = TIM_EGR_UG;
 }
