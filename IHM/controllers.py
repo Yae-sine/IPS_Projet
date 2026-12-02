@@ -270,10 +270,10 @@ class Control :
     def on_change_rotation(self, event):
         nouveau_sens = self.change_rotation.get()
         if nouveau_sens == "Sens aiguille d'une montre":
-            direction = 1
+            direction = 0
             print("Sens horaire : ", direction)
         else :
-            direction = 0
+            direction = 1
             print("Sens trigonométrique : ", direction)
         
         # Envoyer la direction au STM32

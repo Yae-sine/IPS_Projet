@@ -157,7 +157,7 @@ int main(void)
     int vcs_dec = (int)((vCsen - vcs_i) * 100.0f);
 
     /* Tension (avec petit offset de 0.2 V) */
-    float voltage = (adcValue * 3.3f) / 4095.0f - 0.2f;
+    float voltage = (adcValue * 3.3f) / 4095.0f;
     if (voltage < 0.0f) voltage = 0.0f;   // évite valeur négative
 
     int v_i   = (int)voltage;
@@ -165,7 +165,7 @@ int main(void)
     if (v_dec < 0) v_dec = -v_dec;
 
     /* Courant (selon ton montage shunt & ampli) */
-    float current = (voltage / 0.91f - 1.0f) / (0.05f * 67.7f);
+    float current = voltage  * 4.0f / 3.3f;
     int   c_i   = (int)current;
     int   c_dec = (int)((current - c_i) * 100.0f);
     if (c_dec < 0) c_dec = -c_dec;
